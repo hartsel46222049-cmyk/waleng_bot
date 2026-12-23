@@ -11,9 +11,20 @@
 //   GPIO1  <- IR right OUT       GPIO5  -> tilt servo signal
 //   GPIO6  -- OLED SDA (later)   GPIO7  -- OLED SCL (later)
 //
-// Power the servos from 5V (the board's 5V pin is fine for two SG90s, an
-// external 5V supply is better) and share GND with the board. Do NOT power
-// servos from 3V3.
+// POWERING THE BOARD -- READ THIS. Wrong wiring destroys boards:
+//   * Power the C3 by USB, OR feed external 5V into the C3 "5V" pin (its on-board
+//     LDO then makes the 3.3V). NEVER inject external 3.3V straight into the
+//     "3V3" pin: that bypasses the board's regulator/protection, so the power-on
+//     overshoot of a bench/module supply -- a few-ms spike a multimeter cannot
+//     catch, even though the steady reading is a clean 3.3V -- punches through the
+//     3.3V rail and kills the chip (3V3-GND goes short). This has already killed
+//     two boards (3.3V fed to the 3V3 pin + a supply re-plug).
+//   * Do not hot-plug the supply under load; switch the OUTPUT on/off, and never
+//     yank the input while it is running.
+// Power the servos from 5V (an external/module 5V supply is better) and share GND
+// with the board. Do NOT power servos from 3V3. Put a 470-1000 uF cap across the
+// servo 5V (near the servos) and a 220-1k ohm resistor in series with each servo
+// signal line, to block 5V back-feed / inductive spikes into the GPIOs.
 
 // ---------------------------------------------------------------------------
 // Audio: the basic version has no microphone or speaker. A dummy codec keeps
@@ -98,6 +109,15 @@
 #define HEAD_IDLE_ENABLE false
 #define HEAD_IDLE_MIN_MS 8000
 #define HEAD_IDLE_MAX_MS 20000
+
+// ---------------------------------------------------------------------------
+// Sleep clock: after this long with no IR / touch / command, the head goes
+// slack and the OLED shows a big HH:MM clock until the next interaction. The
+// time is set automatically over the network (SNTP during the OTA check-in).
+// Set the timeout to 0 to disable the sleep clock entirely.
+// ---------------------------------------------------------------------------
+#define HEAD_SLEEP_TIMEOUT_MS 30000
+#define CLOCK_TZ "CST-8"   // POSIX TZ string; CST-8 = China Standard Time (UTC+8)
 
 // ---------------------------------------------------------------------------
 // OLED face: a 128x64 monochrome I2C OLED showing the robot's eyes. A 0.96"

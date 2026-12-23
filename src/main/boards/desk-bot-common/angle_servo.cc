@@ -35,7 +35,10 @@ AngleServo::AngleServo(gpio_num_t gpio, ledc_channel_t channel, float center_deg
     channel_config.duty = 0;
     channel_config.hpoint = 0;
     ESP_ERROR_CHECK(ledc_channel_config(&channel_config));
-    SetAngle(0.0f);  // Snap to center at power-up
+    // Start slack: duty is 0, so the servo is not driven yet. The owner energizes
+    // the servos one at a time via SetAngle() (soft start) so two servos' startup
+    // currents don't stack into a brown-out spike. angle() reports center (0)
+    // until the first SetAngle().
 }
 
 void AngleServo::SetAngle(float angle) {

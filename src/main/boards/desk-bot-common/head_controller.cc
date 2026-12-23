@@ -9,6 +9,8 @@
 #include <esp_random.h>
 
 #include <cmath>
+#include <cstdlib>
+#include <ctime>
 #include <string>
 
 #define TAG "HeadController"
@@ -24,6 +26,13 @@ constexpr float kPi = 3.14159265f;
 // motion, cut the servo PWM so it goes slack instead of fighting an end stop.
 constexpr int kDetachIdleMs = 900;
 constexpr float kRestDeg = 8.0f;  // Keep holding when this close to center (no droop)
+// Soft start: wait this long after energizing the first servo before energizing
+// the second at boot, so their inrush/startup currents don't overlap into a
+// brown-out spike.
+constexpr int kServoStaggerMs = 300;
+// Resting-neutral eye "refresh" flicker: how many frames one flicker lasts (loop
+// runs every 20 ms, so ~7 frames ~= 140 ms), scrolling the scan-line pattern.
+constexpr int kScanSteps = 7;
 
 // The calibration saved by the JT_CAT web page (or config.h defaults). Loaded
 // once at boot; used for the servo centers and the follow/clamp range.
@@ -112,6 +121,9 @@ bool HeadController::DigitalSensor::Update(TickType_t now) {
 HeadController::HeadController()
     : pan_(MakePanServo()),
       tilt_(MakeTiltServo()) {
+    // Local time zone for the sleep clock (see CLOCK_TZ in config.h).
+    setenv("TZ", CLOCK_TZ, 1);
+    tzset();
     left_sensor_ = {IR_LEFT_GPIO, IR_ACTIVE_LEVEL, pdMS_TO_TICKS(IR_DEBOUNCE_MS)};
     right_sensor_ = {IR_RIGHT_GPIO, IR_ACTIVE_LEVEL, pdMS_TO_TICKS(IR_DEBOUNCE_MS)};
     touch_sensor_ = {TOUCH_GPIO, TOUCH_ACTIVE_LEVEL, pdMS_TO_TICKS(TOUCH_DEBOUNCE_MS)};
@@ -145,10 +157,13 @@ void HeadController::TaskEntry(void* arg) {
 }
 
 void HeadController::Loop() {
-    // On every power-up, drive both servos to the calibrated center and give
-    // them time to actually get there before doing anything else, so the head
-    // always starts from a known, centered pose.
+    // On every power-up, drive both servos to the calibrated center so the head
+    // always starts from a known, centered pose -- but energize them ONE AT A TIME
+    // (soft start). Two SG90s slewing to center simultaneously stack their
+    // inrush/startup current into a spike big enough to brown out a weak 5V rail;
+    // driving pan, letting it settle, then tilt roughly halves that peak.
     pan_.SetAngle(0.0f);
+    Pause(kServoStaggerMs);
     tilt_.SetAngle(0.0f);
     last_move_tick_ = xTaskGetTickCount();
     Pause(700);
@@ -158,15 +173,19 @@ void HeadController::Loop() {
         ESP_LOGI(TAG, "Zero mode: holding at center (hold BOOT ~2 s to exit)");
         face_.Show(Face::Expression::kSleep);
     } else {
-        // Start calm and centered (no boot wiggle).
-        face_.Show(Face::Expression::kNeutral);
+        BootGreeting();  // Wake-up animation + greeting instead of a bare neutral face
     }
+    last_activity_tick_ = xTaskGetTickCount();
 
     while (true) {
         Request request;
         if (xQueueReceive(command_queue_, &request, pdMS_TO_TICKS(kLoopPeriodMs)) == pdTRUE) {
+            if (asleep_) {
+                WakeUp();
+            }
             HandleRequest(request);
             ScheduleNextIdle(xTaskGetTickCount());
+            last_activity_tick_ = xTaskGetTickCount();
             continue;
         }
         if (zero_mode_) {
@@ -175,20 +194,118 @@ void HeadController::Loop() {
         }
 
         TickType_t now = xTaskGetTickCount();
-        MaybeRelease(now);  // Slacken servos that have sat at a turned pose too long
         bool left = left_sensor_.Update(now);
         bool right = right_sensor_.Update(now);
         bool touch = touch_sensor_.Update(now);
-        UpdateFace(left, right, touch);
+        bool activity = left || right || touch;
+
+        // Asleep: show the clock; any interaction wakes the robot.
+        if (asleep_) {
+            if (activity) {
+                WakeUp();
+                last_activity_tick_ = xTaskGetTickCount();
+            } else {
+                UpdateScreensaver(now);
+            }
+            continue;
+        }
+
+        if (activity || following_) {
+            last_activity_tick_ = now;
+        }
+
+        // Touch gesture: a quick tap is affection (love + nod); a long hold is
+        // being bothered (sad fade, then angry).
+        if (touch && !touch_prev_) {
+            touch_start_ = now;
+        }
+        bool quick_tap = !touch && touch_prev_ &&
+                         static_cast<int32_t>(now - touch_start_) <
+                             static_cast<int32_t>(pdMS_TO_TICKS(500));
+        touch_prev_ = touch;
+        if (quick_tap) {
+            face_.Show(Face::Expression::kLove);
+            Nod();
+            distress_ = 0.0f;
+            face_.Show(Face::Expression::kNeutral);
+            last_activity_tick_ = now;
+            continue;
+        }
+        bool sad_touch = touch && static_cast<int32_t>(now - touch_start_) >=
+                                      static_cast<int32_t>(pdMS_TO_TICKS(500));
+        bool long_touch = touch && static_cast<int32_t>(now - touch_start_) >=
+                                       static_cast<int32_t>(pdMS_TO_TICKS(3000));
+
+        // Quick back-and-forth waving at the IR sensors -> excited star eyes.
+        bool l_edge = left && !prev_left_;
+        bool r_edge = right && !prev_right_;
+        prev_left_ = left;
+        prev_right_ = right;
+        if (l_edge || r_edge) {
+            if (static_cast<int32_t>(now - ir_window_start_) >
+                static_cast<int32_t>(pdMS_TO_TICKS(2000))) {
+                ir_window_start_ = now;
+                ir_pulses_ = 0;
+            }
+            if (++ir_pulses_ >= 4) {
+                ir_pulses_ = 0;
+                face_.Show(Face::Expression::kStar);
+                Happy();
+                face_.Show(Face::Expression::kNeutral);
+                last_activity_tick_ = now;
+                continue;
+            }
+        }
+
+        // Both sensors blocked at once (hands on both sides) -> startled reaction.
+        if (left && right && static_cast<int32_t>(now - both_cooldown_) >= 0) {
+            both_cooldown_ = now + pdMS_TO_TICKS(4000);
+            SurprisedReact();
+            last_activity_tick_ = now;
+            continue;
+        }
+
+        MaybeRelease(now);  // Slacken servos that have sat at a turned pose too long
+
+        bool resting = !left && !right && !touch && !following_ && !long_touch &&
+                       distress_ <= 0.01f;
+        if (long_touch) {
+            scan_step_ = -1;
+            face_.Show(Face::Expression::kAngry);
+        } else if (resting && scan_step_ >= 0) {
+            // Mid-flicker: scroll the low-res scan lines across the eyes.
+            face_.ShowNeutralScan(scan_step_);
+            if (++scan_step_ > kScanSteps) {
+                scan_step_ = -1;
+                next_scan_ = now + pdMS_TO_TICKS(RandomRange(2500, 5000));
+                face_.Show(Face::Expression::kNeutral);  // settle back to a clean face
+            }
+        } else {
+            scan_step_ = -1;
+            UpdateFace(left, right, sad_touch);
+            // While resting on a plain neutral face, fire a quick refresh flicker now
+            // and then.
+            if (resting && static_cast<int32_t>(now - next_scan_) >= 0) {
+                scan_step_ = 0;
+            }
+        }
 
         // Follow: one non-blocking step toward the pose the sensors ask for.
         // Keep stepping after the hand leaves (`following_`) so the head eases
         // all the way back to center instead of stopping partway.
         if (auto_follow_ && (left || right || touch || following_)) {
-            if (left || right || touch) {
+            if (activity) {
                 ScheduleNextIdle(now);
             }
             FollowStep(left, right, touch);
+            continue;
+        }
+
+        // Nothing going on: after the timeout, doze off and show the clock.
+        if (HEAD_SLEEP_TIMEOUT_MS > 0 &&
+            static_cast<int32_t>(now - last_activity_tick_) >=
+                static_cast<int32_t>(pdMS_TO_TICKS(HEAD_SLEEP_TIMEOUT_MS))) {
+            GoToSleep();
             continue;
         }
 
@@ -241,6 +358,9 @@ void HeadController::HandleRequest(const Request& request) {
             break;
         case Command::kShake:
             Shake();
+            face_.Show(Face::Expression::kDizzy);  // giddy for a moment after shaking
+            Pause(900);
+            face_.Show(Face::Expression::kNeutral);
             break;
         case Command::kLookAround:
             LookAround();
@@ -358,6 +478,10 @@ void HeadController::UpdateFace(bool left, bool right, bool touch) {
     if (distress_ < 0.0f) {
         distress_ = 0.0f;
     }
+    if (distress_ > 0.99f) {
+        face_.Show(Face::Expression::kCry);  // peak upset: a full cry
+        return;
+    }
     if (distress_ > 0.01f) {
         int level = static_cast<int>(distress_ * 100.0f);
         face_.ShowSad(level / 8 * 8);  // quantize so it redraws ~12 times
@@ -432,10 +556,12 @@ void HeadController::Happy() {
 }
 
 void HeadController::IdleAction() {
-    switch (RandomRange(0, 3)) {
+    switch (RandomRange(0, 5)) {
         case 0:
             ESP_LOGI(TAG, "Idle: looking around");
+            face_.Show(Face::Expression::kStar);
             LookAround();
+            face_.Show(Face::Expression::kNeutral);
             break;
         case 1:
             ESP_LOGI(TAG, "Idle: curious tilt");
@@ -445,11 +571,95 @@ void HeadController::IdleAction() {
             ESP_LOGI(TAG, "Idle: nod");
             Nod();
             break;
+        case 3:
+            ESP_LOGI(TAG, "Idle: wink");
+            face_.Show(Face::Expression::kWink);
+            MoveTo(8, 2, 250);
+            MoveTo(0, 0, 250);
+            face_.Show(Face::Expression::kNeutral);
+            break;
+        case 4:
+            ESP_LOGI(TAG, "Idle: yawn");
+            face_.Show(Face::Expression::kYawn);
+            Pause(700);
+            face_.Show(Face::Expression::kNeutral);
+            break;
         default:
             ESP_LOGI(TAG, "Idle: happy wiggle");
             Happy();
             break;
     }
+}
+
+void HeadController::BootGreeting() {
+    // A short wake-up: sleepy eyes -> blink -> look around -> happy wiggle.
+    face_.Show(Face::Expression::kSleep);
+    Pause(250);
+    face_.Show(Face::Expression::kBlink);
+    Pause(150);
+    face_.Show(Face::Expression::kNeutral);
+    MoveTo(18, 3, 350);
+    MoveTo(-18, 3, 450);
+    MoveTo(0, 0, 350);
+    Happy();
+    face_.Show(Face::Expression::kNeutral);
+}
+
+void HeadController::WakeUp() {
+    asleep_ = false;
+    face_.Show(Face::Expression::kBlink);
+    Pause(120);
+    face_.Show(Face::Expression::kNeutral);
+    MoveTo(0, 5, 200);  // small stretch
+    MoveTo(0, 0, 200);
+    last_activity_tick_ = xTaskGetTickCount();
+}
+
+void HeadController::GoToSleep() {
+    ESP_LOGI(TAG, "Sleeping: showing the clock (any touch/IR wakes me)");
+    MoveTo(0, 0, 300);                     // return level first
+    face_.Show(Face::Expression::kYawn);   // yawn before dozing off
+    Pause(700);
+    pan_.Release();                        // go slack: no holding current while asleep
+    tilt_.Release();
+    asleep_ = true;
+    // Start the bouncing-face screensaver from center with a random direction.
+    scr_x_ = 64.0f;
+    scr_y_ = 32.0f;
+    scr_vx_ = (esp_random() & 1) ? 2.0f : -2.0f;
+    scr_vy_ = (esp_random() & 1) ? 1.5f : -1.5f;
+    scr_frame_ = 0;
+    clock_blink_tick_ = xTaskGetTickCount();
+    face_.ShowBouncer(static_cast<int>(scr_x_), static_cast<int>(scr_y_), false, 0);
+}
+
+void HeadController::UpdateScreensaver(TickType_t now) {
+    // ~15 fps: advance only every ~66 ms so the I2C flush keeps up.
+    if (static_cast<int32_t>(now - clock_blink_tick_) <
+        static_cast<int32_t>(pdMS_TO_TICKS(66))) {
+        return;
+    }
+    clock_blink_tick_ = now;
+    ++scr_frame_;
+    scr_x_ += scr_vx_;
+    scr_y_ += scr_vy_;
+    const float kMinX = 20.0f, kMaxX = 108.0f, kMinY = 16.0f, kMaxY = 50.0f;
+    if (scr_x_ < kMinX) { scr_x_ = kMinX; scr_vx_ = -scr_vx_; }
+    if (scr_x_ > kMaxX) { scr_x_ = kMaxX; scr_vx_ = -scr_vx_; }
+    if (scr_y_ < kMinY) { scr_y_ = kMinY; scr_vy_ = -scr_vy_; }
+    if (scr_y_ > kMaxY) { scr_y_ = kMaxY; scr_vy_ = -scr_vy_; }
+    bool blink = (scr_frame_ % 40) < 2;   // an occasional blink
+    int zphase = (scr_frame_ / 6) % 3;    // Zzz rising animation
+    face_.ShowBouncer(static_cast<int>(scr_x_), static_cast<int>(scr_y_), blink, zphase);
+}
+
+void HeadController::SurprisedReact() {
+    face_.Show(Face::Expression::kSurprised);
+    MoveTo(0, static_cast<float>(HEAD_TILT_UP_LIMIT_DEG), 180, Ease::kOutBack);  // lean back
+    MoveTo(-16, 8, 120);  // quick dodge left
+    MoveTo(16, 8, 150);   // ...and right
+    MoveTo(0, 0, 220);
+    face_.Show(Face::Expression::kNeutral);
 }
 
 void HeadController::ScheduleNextIdle(TickType_t now) {

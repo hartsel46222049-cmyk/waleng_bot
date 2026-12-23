@@ -96,7 +96,12 @@ void CalibrationServer::Start() {
     AngleServo::InitTimer();
     pan_ = new AngleServo(SERVO_PAN_GPIO, LEDC_CHANNEL_0, 0.0f, false);
     tilt_ = new AngleServo(SERVO_TILT_GPIO, LEDC_CHANNEL_1, 0.0f, false);
-    Apply(cal_.pan_center, cal_.tilt_center);
+    // Soft start: move the servos to center one at a time (see AngleServo) so their
+    // startup currents don't stack into a brown-out spike. Stagger ~300 ms, matching
+    // kServoStaggerMs in head_controller.cc.
+    pan_->SetAngle(static_cast<float>(Clamp(cal_.pan_center, 0, 180)));
+    vTaskDelay(pdMS_TO_TICKS(300));
+    tilt_->SetAngle(static_cast<float>(Clamp(cal_.tilt_center, 0, 180)));
 
     face_.Init(DISPLAY_I2C_SDA_PIN, DISPLAY_I2C_SCL_PIN, DISPLAY_I2C_ADDR, DISPLAY_MIRROR_X,
                DISPLAY_MIRROR_Y);

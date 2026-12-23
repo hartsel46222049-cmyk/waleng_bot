@@ -99,6 +99,13 @@ private:
     void IdleAction();
     void ScheduleNextIdle(TickType_t now);
 
+    // Added behaviors: boot greeting, sleep clock, and richer reactions.
+    void BootGreeting();       // Wake-up animation shown once at power-up
+    void WakeUp();             // Leave sleep: blink + small stretch
+    void GoToSleep();          // Yawn, go slack, start showing the clock
+    void UpdateScreensaver(TickType_t now);  // Animated sleep screen (bouncing face)
+    void SurprisedReact();     // Both hands detected: startled lean-back + dodge
+
     void RegisterMcpTools();
 
     AngleServo pan_;
@@ -114,6 +121,25 @@ private:
     float distress_ = 0.0f;   // 0..1 aggrieved level; fades in/out on touch
     TickType_t next_idle_ = 0;
     TickType_t last_move_tick_ = 0;  // When a servo pose last changed (for MaybeRelease)
+    // Sleep clock + interaction state.
+    bool asleep_ = false;                 // Showing the clock, servos slack
+    TickType_t last_activity_tick_ = 0;   // Last IR/touch/command, for the sleep timeout
+    TickType_t clock_blink_tick_ = 0;     // Frame timer for the sleep screensaver
+    bool clock_colon_ = true;             // (unused; kept for an optional clock)
+    // Bouncing-face screensaver state (sleep mode).
+    float scr_x_ = 64.0f, scr_y_ = 32.0f;
+    float scr_vx_ = 2.0f, scr_vy_ = 1.5f;
+    int scr_frame_ = 0;
+    // Resting-neutral "low-res refresh" eye flicker.
+    int scan_step_ = -1;          // -1 idle; 0..kScanSteps while flickering
+    TickType_t next_scan_ = 0;    // when the next flicker may start
+    bool touch_prev_ = false;             // Touch edge tracking (quick-tap vs hold)
+    TickType_t touch_start_ = 0;
+    bool prev_left_ = false;              // IR edge tracking for the quick-wave combo
+    bool prev_right_ = false;
+    int ir_pulses_ = 0;
+    TickType_t ir_window_start_ = 0;
+    TickType_t both_cooldown_ = 0;        // Cooldown for the both-hands surprise
     std::atomic<bool> auto_follow_{true};
 };
 
