@@ -1,0 +1,120 @@
+#ifndef _HEAD_CONTROLLER_H_
+#define _HEAD_CONTROLLER_H_
+
+#include "angle_servo.h"
+#include "face.h"
+
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
+
+#include <atomic>
+
+// Owns the pan/tilt servos, the two IR sensors and the touch pad, and runs the
+// head behavior on its own task. Ported from the original "waleng_robot"
+// firmware: the head FOLLOWS a nearby hand rather than dodging it.
+//   - right sensor blocked -> turns toward the right and keeps tracking
+//   - left sensor blocked   -> turns toward the left and keeps tracking
+//   - touch, or one side only -> looks up while held
+//   - all clear              -> eases smoothly back to center and level
+// Following is a non-blocking per-loop step so it reacts continuously while a
+// hand is held. MCP gesture commands (nod/shake/etc.) still run as eased
+// animations for when voice is added.
+class HeadController {
+public:
+    HeadController();
+
+    enum class Command {
+        kLookLeft,
+        kLookRight,
+        kLookUp,
+        kLookDown,
+        kCenter,
+        kNod,
+        kShake,
+        kLookAround,
+        kHappy,
+        kSetAngle,
+        kToggleZeroMode,
+    };
+
+    // Thread-safe: may be called from any task (e.g. an MCP tool callback).
+    // `pan`/`tilt` are only used by kSetAngle.
+    bool Post(Command command, int pan = 0, int tilt = 0);
+    void SetAutoFollow(bool enabled) { auto_follow_ = enabled; }
+    void ToggleZeroMode() { Post(Command::kToggleZeroMode); }
+
+private:
+    struct Request {
+        Command command;
+        int pan;
+        int tilt;
+    };
+
+    // A debounced active-low or active-high digital sensor (IR module, touch pad).
+    struct DigitalSensor {
+        gpio_num_t gpio = GPIO_NUM_NC;
+        int active_level = 0;
+        TickType_t debounce = 0;
+        TickType_t active_since = 0;
+        bool raw_active = false;
+
+        bool Update(TickType_t now);
+    };
+
+    enum class Ease {
+        kInOut,    // Slow start, slow stop
+        kOutBack,  // Fast start, slight overshoot, springs back (cute settle)
+    };
+
+    static void TaskEntry(void* arg);
+    void Loop();
+    void HandleRequest(const Request& request);
+
+    // Animates both axes from the current pose to (pan, tilt) degrees over
+    // `duration_ms`. Targets are clamped to the configured range. Blocks the
+    // head task only.
+    void MoveTo(float pan, float tilt, int duration_ms, Ease ease = Ease::kInOut);
+    void Pause(int ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
+
+    // One non-blocking follow step toward the pose implied by the sensors.
+    void FollowStep(bool left, bool right, bool touch);
+
+    // Relaxes (Release()s) the servos once the head has held a turned/raised pose
+    // for a while with no further motion, so a servo is never left stalled against
+    // an end stop. Keeps holding near center (no droop there).
+    void MaybeRelease(TickType_t now);
+
+    // Picks the eye expression from the current pose and inputs (redraws only
+    // when it changes).
+    void UpdateFace(bool left, bool right, bool touch);
+
+    // Gesture moves (driven by MCP tools / boot greeting)
+    void ReturnToCenter();
+    void Nod();
+    void Shake();
+    void LookAround();
+    void CuriousTilt();
+    void Happy();
+    void IdleAction();
+    void ScheduleNextIdle(TickType_t now);
+
+    void RegisterMcpTools();
+
+    AngleServo pan_;
+    AngleServo tilt_;
+    Face face_;
+    DigitalSensor left_sensor_;
+    DigitalSensor right_sensor_;
+    DigitalSensor touch_sensor_;
+    QueueHandle_t command_queue_ = nullptr;
+
+    bool zero_mode_ = false;  // Holding still at center for calibration
+    bool following_ = false;  // Head is off center because it is tracking a hand
+    float distress_ = 0.0f;   // 0..1 aggrieved level; fades in/out on touch
+    TickType_t next_idle_ = 0;
+    TickType_t last_move_tick_ = 0;  // When a servo pose last changed (for MaybeRelease)
+    std::atomic<bool> auto_follow_{true};
+};
+
+#endif  // _HEAD_CONTROLLER_H_

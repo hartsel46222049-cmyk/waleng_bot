@@ -1,0 +1,12 @@
+# ESP-IDF build output (if you ever build inside this repo)
+build/
+managed_components/
+components/
+sdkconfig
+sdkconfig.old
+*.tmp
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.swp
